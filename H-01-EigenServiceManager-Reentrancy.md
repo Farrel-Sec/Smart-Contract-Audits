@@ -2,21 +2,19 @@
 
 ## Executive Summary
 
-* **Finding ID:** H-01
-* **Severity:** High
-* **Impact:** High
-* **Confidence:** Medium
-* **Target Contract:** `contracts/delegation/providers/eigenlayer/EigenServiceManager.sol`
-* **Vulnerable Function:** `slash(address, address, uint256, uint48)` (Lines 58–86)
-* **Category:** Reentrancy / State Integrity / Violation of Checks-Effects-Interactions (CEI) Pattern
+- **Finding ID:** H-01
+- **Severity:** High
+- **Impact:** High
+- **Confidence:** Medium
+- **Target Contract:** `contracts/delegation/providers/eigenlayer/EigenServiceManager.sol`
+- **Vulnerable Function:** `slash(address, address, uint256, uint48)` (Lines 58-86)
+- **Category:** Reentrancy / State Integrity / Violation of Checks-Effects-Interactions (CEI) Pattern
 
 ---
 
 ## Vulnerability Details
 
-A high-severity **Reentrancy and Stale State Read** vulnerability was identified in the `slash()` function of `EigenServiceManager.sol`. 
-
-The function measures collateral balances prior to initiating an external call, executes inter-contract calls to slash operators/strategies, and subsequently evaluates the balance change post-call.
+A high-severity **Reentrancy and Stale State Read** vulnerability was identified in the `slash()` function of `EigenServiceManager.sol`. The function measures collateral balances prior to initiating an external call, executes inter-contract calls to slash operators/strategies, and subsequently evaluates the balance change post-call.
 
 ### Code Analysis
 
@@ -50,73 +48,48 @@ function slash(
 
 ### Vulnerability Mechanism
 
-1. **Unprotected External Call:** Line 78 initiates external calls to `allocationManager` and `strategyManager`. If any external strategy implementation or token hook (e.g., ERC-777 callbacks) triggers execution flow control back to an untrusted contract, a reentrancy attack vector is opened.
-2. **State Desynchronization:** During reentrancy, an attacker can manipulate `_slashedCollateral` balances (e.g., via deposit or transfer hooks) before line 82 is reached.
-3. **Stale Data Evaluation:** Because `beforeSlash` was captured prior to the external call, any state modification during the external interaction invalidates the invariant $slashedAmount = beforeSlash - afterSlash$, leading to incorrect validation or Denial-of-Service (DoS) when calculating token changes.
+1. **Unprotected External Call:** Line 78 initiates external calls to `allocationManager` and `strategyManager`. If any external strategy implementation or token hook triggers execution flow control back to an untrusted contract, a reentrancy attack vector is opened.
+2. **State Desynchronization:** During reentrancy, an attacker can manipulate `_slashedCollateral` balances before line 82 is reached.
+3. **Stale Data Evaluation:** Because `beforeSlash` was captured prior to the external call, any state modification during the external interaction invalidates `slashedAmount = beforeSlash - afterSlash`, leading to incorrect validation or Denial-of-Service (DoS).
 
 ---
 
 ## Impact
 
-* **Logic Bypass & DoS:** An attacker can manipulate internal collateral balances during slash execution, causing legitimate slashing operations to unexpectedly revert (`SlashFailed`).
-* **State Inconsistency:** Reentering `slash()` or dependent state functions within the execution context violates accounting invariants.
+- **Logic Bypass & DoS:** An attacker can manipulate internal collateral balances during slash execution, causing legitimate slashing operations to unexpectedly revert (`SlashFailed`).
+- **State Inconsistency:** Reentering `slash()` or dependent state functions within the execution context violates accounting invariants.
+
+---
+
+## Proof of Concept (Foundry)
+
+- **Test File:** [`poc/EigenServiceManagerReentrancy.t.sol`](./poc/EigenServiceManagerReentrancy.t.sol)
+
+```bash
+forge test --match-path test/EigenServiceManagerReentrancy.t.sol -vvv
+```
 
 ---
 
 ## Remediation & Mitigation
 
-1. **Enforce Reentrancy Protection (`nonReentrant`)**
-   Because `slash()` relies on a balance-before and balance-after calculation around an external call (`_slash()`), the post-call balance check cannot simply be moved before the interaction. Instead, inherit OpenZeppelin's `ReentrancyGuardUpgradeable` (or `ReentrancyGuard`) and apply the `nonReentrant` modifier to `slash()` as well as any state-sharing functions.
+Inherit OpenZeppelin's `ReentrancyGuardUpgradeable` (or `ReentrancyGuard`) and apply the `nonReentrant` modifier to `slash()` as well as any state-sharing functions:
 
-2. **Recommended Code Fix**
-   ```diff
-   + import { ReentrancyGuardUpgradeable } from "@openzeppelin/contracts-upgradeable/utils/ReentrancyGuardUpgradeable.sol";
+```diff
++ import { ReentrancyGuardUpgradeable } from "@openzeppelin/contracts-upgradeable/utils/ReentrancyGuardUpgradeable.sol";
 
-   - contract EigenServiceManager is ... {
-   + contract EigenServiceManager is ..., ReentrancyGuardUpgradeable {
+- contract EigenServiceManager is ... {
++ contract EigenServiceManager is ..., ReentrancyGuardUpgradeable {
 
-       function slash(
-           address _strategy,
-           address _operator,
-           uint256 _slashShare,
-           uint48 _wiggle
-   -   ) external onlyOwner {
-   +   ) external onlyOwner nonReentrant {
-           uint256 beforeSlash = _slashedCollateral.balanceOf(address(this));
-           _slash(_strategy, _operator, _slashShare);
-           // Post-call balance validation is now protected against reentrant state manipulation
-       }
-   }
-
-  
-## Static Analysis & Tool Verification
-
-### Environment & Tooling
-| Tool / Framework | Configuration / Flags | Purpose |
-| :--- | :--- | :--- |
-| **Target Repository** | `exactly/protocol` (`22596c7ffe9c5e2cd78686e6e8b69319e988c903`) | Audited smart contract codebase |
-| **Node.js / NPM** | `--legacy-peer-deps --ignore-scripts` | Dependency installation bypassing OpenZeppelin peer conflicts and Hardhat post-install scripts |
-| **Foundry (`forge`)** | `forge build --build-info` | Solidity compilation and generation of build artifacts |
-| **Slither** | `--compile-force-framework foundry` | Static vulnerability analysis targeting Foundry build artifacts |
-
----
-
-### Reproduction Steps
-
-Run the following commands to replicate the audit environment and static analysis output:
-
-```bash
-# 1. Clone repository and checkout target commit
-git clone [https://github.com/exactly/protocol.git](https://github.com/exactly/protocol.git)
-cd protocol
-git checkout 22596c7ffe9c5e2cd78686e6e8b69319e988c903
-
-# 2. Install dependencies cleanly
-npm install --legacy-peer-deps --ignore-scripts
-
-# 3. Compile contracts with build-info metadata
-forge clean
-forge build --build-info
-
-# 4. Run Slither static analysis
-slither . --compile-force-framework foundry --checklist > slither_report.md
+      function slash(
+          address _strategy,
+          address _operator,
+          uint256 _slashShare,
+          uint48 _wiggle
+-     ) external onlyOwner {
++     ) external onlyOwner nonReentrant {
+          uint256 beforeSlash = _slashedCollateral.balanceOf(address(this));
+          _slash(_strategy, _operator, _slashShare);
+      }
+  }
+```
